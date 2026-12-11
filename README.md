@@ -24,13 +24,13 @@
 
 ## Install
 
-On Windows, paste this into PowerShell. It downloads the latest x64 installer, checks its SHA-256 checksum, and opens Srin.
+On Windows, paste this into PowerShell. It checks the latest x64 package against its SHA-256 checksum, installs Srin for your Windows account, and opens it.
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Saswat545/srin/main/get.ps1')))
 ```
 
-You can also download the installer from [Srin releases](https://github.com/Saswat545/srin/releases/latest).
+Windows packages are available from [Srin releases](https://github.com/Saswat545/srin/releases/latest).
 
 To build from source, run these commands from the project folder. On Windows, use Git Bash.
 

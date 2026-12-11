@@ -2,7 +2,7 @@
 #
 #   & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/Saswat545/srin/main/get.ps1')))
 #
-# Downloads the latest release's installer, runs it silently (per user, no admin prompt) and opens Srin.
+# Installs the latest release for the current Windows user and opens Srin.
 # Use curl.exe, not curl: in Windows PowerShell 5.1, curl is an alias for Invoke-WebRequest.
 #
 # Environment:
@@ -19,13 +19,25 @@
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
 
-  # Keep in step with the "Attach to a draft release" step in .github/workflows/release.yml.
-  $name = 'Srin-windows-x64-setup.exe'
   $repo = if ($env:SRIN_REPO) { $env:SRIN_REPO } else { 'Saswat545/srin' }
+  $archiveName = 'Srin-windows-x64.zip'
+  $installerName = 'Srin-windows-x64-setup.exe'
   $url = $env:SRIN_URL
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   if (-not $url) {
-    if ($env:SRIN_VERSION) { $url = "https://github.com/$repo/releases/download/$($env:SRIN_VERSION)/$name" }
-    else { $url = "https://github.com/$repo/releases/latest/download/$name" }
+    $ref = if ($env:SRIN_VERSION) { "tags/$([Uri]::EscapeDataString($env:SRIN_VERSION))" } else { 'latest' }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$ref" -UserAgent 'Srin-Installer'
+    foreach ($name in @($installerName, $archiveName)) {
+      $asset = $release.assets | Where-Object name -eq $name | Select-Object -First 1
+      $checksum = $release.assets | Where-Object name -eq "$name.sha256" | Select-Object -First 1
+      if ($asset -and $checksum) { break }
+    }
+    if (-not ($asset -and $checksum)) { throw 'This release does not contain a Windows x64 package and checksum.' }
+    $url = $asset.browser_download_url
+    $checksumUrl = $checksum.browser_download_url
+  } else {
+    $name = [IO.Path]::GetFileName(([Uri]$url).AbsolutePath)
+    $checksumUrl = "$url.sha256"
   }
 
   if (-not [Environment]::Is64BitOperatingSystem) {
@@ -33,8 +45,11 @@
     exit 1
   }
 
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('srin-' + [Guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $isArchive = $name.EndsWith('.zip', [StringComparison]::OrdinalIgnoreCase)
+  $name = if ($isArchive) { $archiveName } else { $installerName }
+  $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+  $tmp = Join-Path $tempRoot ('srin-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $tmp | Out-Null
   $setup = Join-Path $tmp $name
   $checksumFile = Join-Path $tmp "$name.sha256"
 
@@ -45,12 +60,11 @@
     if ($curl) {
       & $curl.Source -fsSL $url -o $setup
       if ($LASTEXITCODE -ne 0) { throw "download failed: $url (curl exit code $LASTEXITCODE)" }
-      & $curl.Source -fsSL "$url.sha256" -o $checksumFile
+      & $curl.Source -fsSL $checksumUrl -o $checksumFile
       if ($LASTEXITCODE -ne 0) { throw 'Could not download the installer checksum.' }
     } else {
-      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
       Invoke-WebRequest -Uri $url -OutFile $setup -UseBasicParsing
-      Invoke-WebRequest -Uri "$url.sha256" -OutFile $checksumFile -UseBasicParsing
+      Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumFile -UseBasicParsing
     }
     if (-not (Test-Path $setup) -or (Get-Item $setup).Length -lt 1MB) { throw "download failed: $url" }
     $expected = (Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+', 2
@@ -58,29 +72,57 @@
       throw 'The installer checksum did not match.'
     }
 
-    # Close a running copy so the installer can replace it (roamies: its program name before the rename).
+    $appRoot = Join-Path $env:LOCALAPPDATA 'Srin'
+    if ($isArchive) {
+      # A new version goes into its own directory. The model cache stays beside it.
+      $installDir = Join-Path $appRoot ("app-" + $expected[0].Substring(0, 12).ToLowerInvariant())
+      $app = Join-Path $installDir 'srin.exe'
+      if (-not (Test-Path -LiteralPath $app)) {
+        $extracted = Join-Path $tmp 'package'
+        Expand-Archive -LiteralPath $setup -DestinationPath $extracted
+        foreach ($file in @('srin.exe', 'srin-node.exe', 'srin-voice.exe', 'srin-hands.exe', 'sidecar/sidekick.mjs', 'sidecar/agentrun.mjs')) {
+          if (-not (Test-Path -LiteralPath (Join-Path $extracted $file) -PathType Leaf)) { throw "The package is missing $file" }
+        }
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+        # Copy the launcher last so a failed copy can be retried safely.
+        Get-ChildItem -LiteralPath $extracted | Where-Object Name -ne 'srin.exe' |
+          ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $extracted 'srin.exe') -Destination $app
+      }
+    }
+
+    # Only stop copies from the known install directories.
     $dirs = foreach ($root in @($env:LOCALAPPDATA, $env:ProgramFiles)) {
       foreach ($folder in @('Srin', 'Jarvis', 'Roamies')) { Join-Path $root $folder }
     }
     Get-Process -Name srin, jarvis, roamies -ErrorAction SilentlyContinue | Where-Object {
-      $p = $_.Path; $p -and ($dirs | Where-Object { [IO.Path]::GetDirectoryName($p) -eq $_ })
+      $p = $_.Path; $p -and ($dirs | Where-Object { $p.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
     } | Stop-Process -Force -ErrorAction SilentlyContinue
 
-    Write-Host '-> installing'
-    $proc = Start-Process -FilePath $setup -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "the installer failed (exit code $($proc.ExitCode))" }
-
-    $app = $dirs | ForEach-Object { Join-Path $_ 'srin.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $app) { throw 'the installer finished, but Srin is not where it should be' }
-    if ($env:SRIN_NO_OPEN -ne '1') { Start-Process -FilePath $app }
+    if ($isArchive) {
+      $programs = [Environment]::GetFolderPath('Programs')
+      $shell = New-Object -ComObject WScript.Shell
+      $shortcut = $shell.CreateShortcut((Join-Path $programs 'Srin.lnk'))
+      $shortcut.TargetPath = $app
+      $shortcut.Arguments = '--panel'
+      $shortcut.WorkingDirectory = $installDir
+      $shortcut.Save()
+    } else {
+      Write-Host '-> installing'
+      $proc = Start-Process -FilePath $setup -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+      if ($proc.ExitCode -ne 0) { throw "the installer failed (exit code $($proc.ExitCode))" }
+      $app = $dirs | ForEach-Object { Join-Path $_ 'srin.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+    if (-not $app -or -not (Test-Path -LiteralPath $app)) { throw 'Srin was not installed where expected.' }
+    if ($env:SRIN_NO_OPEN -ne '1') { Start-Process -FilePath $app -ArgumentList '--panel' }
     Write-Host "Srin is installed in $(Split-Path $app)" -ForegroundColor Green
   } catch {
     Write-Host "error: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
   } finally {
-    Remove-Item -LiteralPath $setup,$checksumFile -Force -ErrorAction SilentlyContinue
-    if ((Get-ChildItem -LiteralPath $tmp -Force | Measure-Object).Count -eq 0) {
-      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    $resolved = [IO.Path]::GetFullPath($tmp)
+    if ((Split-Path -Parent $resolved) -eq $tempRoot -and (Split-Path -Leaf $resolved) -match '^srin-[a-f0-9]{32}$') {
+      Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 }
